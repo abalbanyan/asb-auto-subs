@@ -24,8 +24,13 @@ Auto-load asbplayer Subtitles automatically finds Japanese subtitle files from [
 6. Create a [Jimaku account](https://jimaku.cc/login) and generate an [API key](https://jimaku.cc/account).
 7. Open the pinned extension popup, enter the API key, and click Set.
 8. Open an anime episode on Crunchyroll.
+9. On asbplayer v1.23 or later, click the asbplayer icon in your browser toolbar or Extensions menu. Choose **External extensions**, find this extension's ID (shown on `chrome://extensions/`), click **Approve**, then **Confirm**. Keep the episode tab selected while subtitles load. On Chrome, the notification's **Open asbplayer** button is an optional shortcut that opens the approval screen in a new tab and returns you to the episode after approval. Approval is required once per extension installation.
 
 The extension popup shows the currently detected series and episode. Use Saved filters to select a preferred subtitle filename pattern for a series.
+
+asbplayer v1.25 and later reject simulated file drops. This extension uses asbplayer's approved extension API for automatic loading, with drag-and-drop support retained for older versions. If a subtitle was downloaded before approval, applying the saved filter again retries loading without downloading a duplicate file.
+
+If you remove this extension from asbplayer's **External extensions** list, refresh the episode to request approval again. The existing subtitle download is reused.
 
 ## Build Locally
 

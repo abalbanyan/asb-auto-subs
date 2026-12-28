@@ -1,4 +1,5 @@
 import { animeSites } from "./animeSites";
+import { getAsbplayerIconUrl, loadSubtitlesIntoAsbplayer, openAsbplayerApproval } from "./asbplayer";
 import {
   AnimeMetaData,
   DisabledSeries,
@@ -23,8 +24,15 @@ const jimakuErrors = new Map([
     "You downloaded too many subtitles in a short amount of time. Try again in a short bit",
   ],
 ]);
-let lastProcessedUrl = "";
+type EpisodeNavigation = {
+  url: string;
+  documentId?: string;
+  revision: number;
+};
+const lastProcessedNavigation = new Map<number, EpisodeNavigation>();
+const committedNavigation = new Map<number, { documentId?: string; revision: number }>();
 let lastMissingApiKeyPromptUrl = "";
+const subtitleDownloadsInProgress = new Map<string, Promise<string | undefined>>();
 
 type SubtitleLookup = {
   storageId: string | number;
@@ -53,14 +61,8 @@ async function alreadyDownloaded(
   const key = episodeKey(id, episode);
   const selectedKey = selectedSubtitleKey(id, episode);
   const result = await chrome.storage.local.get([key, selectedKey]);
-  if (
-    Object.keys(result).length > 0 &&
-    result[selectedKey] === selectedSubtitleName
-  ) {
-    return true;
-  }
-  await chrome.storage.local.set({ [key]: true, [selectedKey]: selectedSubtitleName });
-  return false;
+  return typeof result[key] === "number" &&
+    result[selectedKey] === selectedSubtitleName;
 }
 
 function getAnimeSiteKey(url: string) {
@@ -100,12 +102,14 @@ async function notifySuccess(
   loadedIntoAsb: boolean,
   animeMetaData: Pick<AnimeMetaData, "title" | "episode">,
   name: string,
+  loadError?: string,
 ) {
   await chrome.tabs.sendMessage(tabId, {
     action: loadedIntoAsb ? "notifyLoadedIntoAsb" : "notifySuccess",
     title: animeMetaData.title,
     episode: animeMetaData.episode,
     name,
+    loadError,
   });
 }
 
@@ -133,18 +137,60 @@ function arrayBufferToBase64(buffer: ArrayBuffer) {
   return btoa(binary);
 }
 
-async function loadSubsIntoAsb(tabId: number, url: string, name: string) {
+async function loadSubsIntoAsb(tabId: number, url: string, name: string, navigationUrl?: string) {
   try {
+    const expectedUrl = navigationUrl || (await chrome.tabs.get(tabId)).url;
     const response = await fetch(url);
-    if (!response.ok) return false;
+    if (!response.ok) {
+      return {
+        loadedIntoAsb: false,
+        asbError: "Could not fetch the subtitle contents for asbplayer.",
+      };
+    }
     const base64 = arrayBufferToBase64(await response.arrayBuffer());
-    return <boolean>await chrome.tabs.sendMessage(tabId, {
+    let result: boolean | null;
+    try {
+      result = await loadSubtitlesIntoAsbplayer(
+        tabId,
+        name,
+        base64,
+        () => chrome.tabs.sendMessage(tabId, {
+          action: "notifyAsbplayerApprovalRequired",
+          asbplayerIconUrl: getAsbplayerIconUrl(),
+          message: `Click the asbplayer extension icon in your browser toolbar (or Extensions menu), choose External extensions, then Approve and Confirm extension ${chrome.runtime.id} to enable automatic loading.`,
+          canOpenApproval: !chrome.runtime.getURL("").startsWith("moz-extension:"),
+        }).then(() => {}, () => {}),
+        expectedUrl,
+      );
+    } finally {
+      await chrome.tabs.sendMessage(tabId, { action: "dismissAsbplayerApproval" })
+        .catch(() => {});
+    }
+    if (result === true) return { loadedIntoAsb: true };
+    if (result === false) {
+      return { loadedIntoAsb: false, asbError: "asbplayer did not load the subtitle file." };
+    }
+
+    // asbplayer versions before v1.23 do not expose the external API.
+    const loadedIntoAsb = !!(await chrome.tabs.sendMessage(tabId, {
       action: "loadSubsIntoAsb",
       name,
       base64,
-    });
-  } catch {
-    return false;
+    }));
+    return {
+      loadedIntoAsb,
+      asbError: loadedIntoAsb
+        ? undefined
+        : "Could not load into asbplayer. Check that it is installed and enabled.",
+    };
+  } catch (error) {
+    console.warn("Failed to load subtitles into asbplayer", error);
+    return {
+      loadedIntoAsb: false,
+      asbError: error instanceof Error
+        ? error.message
+        : "Could not load into asbplayer. Refresh the episode and try again.",
+    };
   }
 }
 
@@ -511,11 +557,73 @@ function normalizeSubtitlePattern(value: string) {
     .trim();
 }
 
+function startSubtitleDownload(
+  url: string,
+  name: string,
+  lookup: SubtitleLookup,
+  episode: number,
+) {
+  const key = episodeKey(lookup.storageId, episode);
+  const downloadKey = `${key}:${name}`;
+  const inProgress = subtitleDownloadsInProgress.get(downloadKey);
+  if (inProgress) return inProgress;
+  let finishDownload!: (error?: string) => void;
+  const pendingDownload = new Promise<string | undefined>((resolve) => {
+    finishDownload = (error) => {
+      subtitleDownloadsInProgress.delete(downloadKey);
+      resolve(error);
+    };
+  });
+  subtitleDownloadsInProgress.set(downloadKey, pendingDownload);
+
+  try {
+    chrome.downloads.download(
+      {
+        url,
+        filename: `subs/${name}`,
+        saveAs: false,
+      },
+      async (downloadId) => {
+        let downloadErrorMessage: string | undefined;
+        try {
+          const downloadError = chrome.runtime.lastError;
+          if (downloadError || typeof downloadId !== "number") {
+            downloadErrorMessage = downloadError?.message || "Chrome could not start the subtitle download.";
+            console.warn("Failed to download subtitles", downloadErrorMessage);
+            return;
+          }
+
+          const isArchive = [".zip", ".rar", ".7z"].some((ending) =>
+            name.endsWith(ending),
+          );
+          if (isArchive) {
+            await markMultipleAsDownloaded(name, lookup.storageId);
+          }
+          await chrome.storage.local.set({
+            ...(isArchive ? {} : { [lastDownloadedKeyName]: key }),
+            [key]: downloadId,
+            [selectedSubtitleKey(lookup.storageId, episode)]: name,
+          });
+        } catch (error) {
+          console.warn("Failed to record subtitle download", error);
+        } finally {
+          finishDownload(downloadErrorMessage);
+        }
+      },
+    );
+  } catch (error) {
+    console.warn("Failed to start subtitle download", error);
+    finishDownload(error instanceof Error ? error.message : "Could not start the subtitle download.");
+  }
+  return pendingDownload;
+}
+
 async function downloadSubs(
   tabId: number,
   title: string,
   lookup: SubtitleLookup,
   episode: number,
+  expectedUrl?: string,
 ) {
   const subs = await fetchSubs(lookup, episode);
   if (typeof subs === "string") {
@@ -530,67 +638,54 @@ async function downloadSubs(
     episode,
     name,
   );
-  if (hasAlreadyBeenDownloaded) {
-    return { alreadyDownloaded: true };
-  }
-
   const shouldLoadIntoAsb = !compressedFileEndings.some((ending) =>
     name.endsWith(ending),
   );
-  let loadedIntoAsb = false;
 
-  if (shouldLoadIntoAsb) {
-    loadedIntoAsb = await loadSubsIntoAsb(tabId, url, name);
+  if (expectedUrl && (await chrome.tabs.get(tabId)).url !== expectedUrl) {
+    return { cancelled: true };
   }
 
-  chrome.downloads.download(
-    {
-      url,
-      filename: `subs/${name}`,
-      saveAs: false,
-    },
-    async (downloadId) => {
-      if (chrome.runtime.lastError) {
-        return chrome.runtime.lastError.message;
-      }
-      if (name.endsWith(".zip") || name.endsWith(".rar")) {
-        await markMultipleAsDownloaded(name, lookup.storageId);
-      } else {
-        const key = episodeKey(lookup.storageId, episode);
-        await chrome.storage.local.set({
-          [lastDownloadedKeyName]: key,
-          [key]: downloadId,
-          [selectedSubtitleKey(lookup.storageId, episode)]: name,
-        });
-      }
-    },
-  );
-  return { loadedIntoAsb, name };
+  // Download immediately even when the asbplayer approval is still pending.
+  const downloadResult = hasAlreadyBeenDownloaded
+    ? Promise.resolve(undefined)
+    : startSubtitleDownload(url, name, lookup, episode);
+  const { loadedIntoAsb, asbError } = shouldLoadIntoAsb
+    ? await loadSubsIntoAsb(tabId, url, name, expectedUrl)
+    : { loadedIntoAsb: false, asbError: undefined };
+  const downloadError = await downloadResult;
+  if (downloadError) return { error: downloadError, loadedIntoAsb, asbError, name };
+
+  // A downloaded file may still need loading after approval, a refresh, or an
+  // asbplayer update. Only suppress the duplicate download, not the load attempt.
+  if (hasAlreadyBeenDownloaded) {
+    return {
+      alreadyDownloaded: !shouldLoadIntoAsb,
+      loadedIntoAsb,
+      asbError,
+      name,
+    };
+  }
+
+  return { loadedIntoAsb, asbError, name };
 }
 
 async function removeLastDownloaded() {
   const storedAutoDelete = (await chrome.storage.sync.get("autoDelete"))
     .autoDelete;
   const autoDelete = storedAutoDelete ?? true;
-  if (autoDelete)  {
-    let lastDownloadedKey: string;
-    lastDownloadedKey = (await chrome.storage.local.get(lastDownloadedKeyName))[lastDownloadedKeyName];
-    chrome.storage.local.get(lastDownloadedKey, async (result) => {
-      if (Object.keys(result).length === 0) return;
-      const downloadId = result[lastDownloadedKey];
-      if (downloadId === true) return;
-      try {
-        await chrome.downloads.removeFile(downloadId);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (!message.includes("Download file already deleted")) {
-          throw error;
-        }
-      }
-      await chrome.storage.local.remove(lastDownloadedKey);
-      await chrome.storage.local.remove(`${lastDownloadedKey}_selectedSubtitle`);
-    });
+  if (!autoDelete) return;
+  const lastDownloadedKey = (await chrome.storage.local.get(lastDownloadedKeyName))[lastDownloadedKeyName];
+  if (typeof lastDownloadedKey !== "string") return;
+  const downloadId = (await chrome.storage.local.get(lastDownloadedKey))[lastDownloadedKey];
+  if (typeof downloadId !== "number") return;
+  try {
+    await chrome.downloads.removeFile(downloadId);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!message.includes("Download file already deleted")) throw error;
   }
+  await chrome.storage.local.remove([lastDownloadedKey, `${lastDownloadedKey}_selectedSubtitle`]);
 }
 
 chrome.runtime.onInstalled.addListener((details) => {
@@ -600,84 +695,108 @@ chrome.runtime.onInstalled.addListener((details) => {
   });
 });
 
-chrome.webNavigation.onCompleted.addListener((details) => {
-  if (details.frameId !== 0) return;
-  chrome.tabs.get(details.tabId, async (tab) => {
-    if (!tab.url || !getAnimeSiteKey(tab.url)) return;
-    if (await isExtensionDisabled()) return;
-    if (await hasStoredJimakuApiKey()) return;
-    await promptForMissingJimakuApiKey(details.tabId, tab.url, false);
-  });
-});
+type EpisodeNavigationDetails = Pick<chrome.webNavigation.WebNavigationFramedCallbackDetails,
+  "tabId" | "frameId" | "url" | "documentId">;
 
-chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
+async function handleEpisodeNavigation(details: EpisodeNavigationDetails) {
   if (details.frameId !== 0) return;
-  chrome.tabs.get(details.tabId, async (tab) => {
-    if (tab.url !== details.url || lastProcessedUrl === details.url) return;
-    if (await isExtensionDisabled()) return;
+  const revision = committedNavigation.get(details.tabId)?.revision || 0;
+  const tab = await chrome.tabs.get(details.tabId);
+  if (tab.url !== details.url || await isExtensionDisabled()) return;
+  const committed = committedNavigation.get(details.tabId);
+  if ((committed?.revision || 0) !== revision) return;
+  if (details.documentId && committed?.documentId && details.documentId !== committed.documentId) return;
+
+  const previous = lastProcessedNavigation.get(details.tabId);
+  if (previous?.url === details.url && previous.documentId === details.documentId && previous.revision === revision) return;
+  const navigation: EpisodeNavigation = { url: details.url, documentId: details.documentId, revision };
+  lastProcessedNavigation.set(details.tabId, navigation);
+  const isCurrentNavigation = async () =>
+    lastProcessedNavigation.get(details.tabId) === navigation &&
+    (await chrome.tabs.get(details.tabId)).url === details.url;
+
+  const animeSiteKey = getAnimeSiteKey(details.url);
+  if (!animeSiteKey) return;
+  await chrome.scripting.insertCSS({
+    target: { tabId: details.tabId },
+    files: ["css/index.css"],
+  });
+  await chrome.scripting.executeScript({
+    target: { tabId: details.tabId },
+    files: ["dist/injectScript.js"],
+  });
+  if (!(await isCurrentNavigation())) return;
+
+  if (!(await hasStoredJimakuApiKey())) {
+    await promptForMissingJimakuApiKey(details.tabId, details.url);
+    return;
+  }
+
+  const animeMetaData = await getAnimeMetaData(details.tabId, animeSiteKey);
+  if (!animeMetaData || !(await isCurrentNavigation())) return;
+  const { title, episode } = animeMetaData;
+  if (!episode || !title) {
+    await notifyError(details.tabId, "Couldn't get anime data");
+    return;
+  }
+  if (await isSeriesDisabled(title)) return;
+  const subtitleLookup = await resolveSubtitleLookup(title, animeMetaData.anilistId, details.tabId);
+  if (!(await isCurrentNavigation())) return;
+  if (typeof subtitleLookup === "string") {
+    await notifyError(details.tabId, subtitleLookup);
+    return;
+  }
+  if (!subtitleLookup) {
+    await notifyError(details.tabId, "Failed resolving subtitles entry");
+    return;
+  }
+  if (await isExtensionDisabled() || await isSeriesDisabled(title)) return;
+
+  // A reload must retry asbplayer's handshake without deleting and downloading
+  // the current subtitle again. Auto-delete still applies to a different episode.
+  const lastDownloadedKey = (await chrome.storage.local.get(lastDownloadedKeyName))[lastDownloadedKeyName];
+  if (typeof lastDownloadedKey === "string" && lastDownloadedKey !== episodeKey(subtitleLookup.storageId, episode)) {
     await removeLastDownloaded();
-    lastProcessedUrl = tab.url;
-    const animeSiteKey = getAnimeSiteKey(tab.url);
-    if (!animeSiteKey) return;
-    await chrome.scripting.insertCSS({
-      target: { tabId: details.tabId },
-      files: ["css/index.css"],
-    });
-    await chrome.scripting.executeScript({
-      target: { tabId: details.tabId },
-      files: ["dist/injectScript.js"],
-    });
+  }
+  if (!(await isCurrentNavigation())) return;
+  const result = await downloadSubs(details.tabId, title, subtitleLookup, episode, details.url);
+  if (result.cancelled || !(await isCurrentNavigation())) return;
+  if (result.alreadyDownloaded) {
+    await chrome.tabs.sendMessage(details.tabId, { action: "alreadyDownloadedInfo" });
+  } else if (result.error) {
+    await notifyError(details.tabId, result.error);
+  } else if (result.name) {
+    await notifySuccess(details.tabId, !!result.loadedIntoAsb, { title, episode }, result.name, result.asbError);
+  }
+}
 
-    if (!(await hasStoredJimakuApiKey())) {
-      await promptForMissingJimakuApiKey(details.tabId, tab.url);
-      return;
-    }
-
-    const animeMetaData = await getAnimeMetaData(details.tabId, animeSiteKey);
-    if (!animeMetaData) return;
-    const { title, episode } = animeMetaData;
-    if (!episode || !title) {
-      notifyError(details.tabId, "Couldn't get anime data");
-      return;
-    }
-    if (await isSeriesDisabled(title)) return;
-    const subtitleLookup = await resolveSubtitleLookup(
-      title,
-      animeMetaData.anilistId,
-      details.tabId,
-    );
-    if (typeof subtitleLookup === "string") {
-      notifyError(details.tabId, subtitleLookup);
-      return;
-    }
-    if (!subtitleLookup) {
-      notifyError(details.tabId, "Failed resolving subtitles entry");
-      return;
-    }
-    if (await isExtensionDisabled() || await isSeriesDisabled(title)) return;
-    const result = await downloadSubs(
-      details.tabId,
-      title,
-      subtitleLookup,
-      episode,
-    );
-    if (result.alreadyDownloaded) {
-      chrome.tabs.sendMessage(details.tabId, {
-        action: "alreadyDownloadedInfo",
-      });
-    } else if (result.error) notifyError(details.tabId, result.error);
-    else if (result.name) {
-      notifySuccess(
-        details.tabId,
-        !!result.loadedIntoAsb,
-        { title, episode },
-        result.name,
-      );
-    }
-  });
+chrome.webNavigation.onCommitted.addListener((details) => {
+  if (details.frameId !== 0) return;
+  const revision = (committedNavigation.get(details.tabId)?.revision || 0) + 1;
+  committedNavigation.set(details.tabId, { documentId: details.documentId, revision });
+  lastProcessedNavigation.delete(details.tabId);
 });
+
+const onEpisodeNavigation = (details: chrome.webNavigation.WebNavigationFramedCallbackDetails) =>
+  handleEpisodeNavigation(details).catch((error) => {
+    console.error("Failed to load subtitles after navigation", error);
+  });
+
+chrome.webNavigation.onCompleted.addListener(onEpisodeNavigation);
+chrome.webNavigation.onHistoryStateUpdated.addListener(onEpisodeNavigation);
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.action === "openAsbplayerApproval") {
+    if (sender.tab?.id === undefined) {
+      sendResponse({ opened: false, error: "Open the approval request from the episode tab." });
+      return;
+    }
+    openAsbplayerApproval(sender.tab.id).then(sendResponse, () => {
+      sendResponse({ opened: false, error: "Could not open asbplayer. Open it from the toolbar and choose External extensions." });
+    });
+    return true;
+  }
+
   if (message.action === "getCurrentAnimeMetaData") {
     getCurrentAnimeMetaData().then(sendResponse);
     return true;
@@ -795,9 +914,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         );
       }
       sendResponse({
-        refreshed: !result.error && !result.alreadyDownloaded,
+        refreshed: !!result.loadedIntoAsb,
         alreadyDownloaded: !!result.alreadyDownloaded,
-        error: result.error,
+        error: result.error || result.asbError,
       });
     })();
     return true;

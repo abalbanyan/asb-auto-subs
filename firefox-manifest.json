@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Auto-load asbplayer Subtitles",
   "description": "Automatically matches Jimaku subtitles for anime episodes on Crunchyroll and loads them into asbplayer.",
-  "version": "0.0.22",
+  "version": "0.0.23",
   "background": {
     "scripts": ["dist/background.js"]
   },

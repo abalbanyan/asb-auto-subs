@@ -1,47 +1,47 @@
-name: "tagged-release"
+name: tagged-release
 
-on: 
+on:
   push:
     tags:
       - "v*"
 
+permissions:
+  contents: write
+
 jobs:
   tagged-release:
-    name: 'Tagged Release'
-    runs-on: 'ubuntu-latest'
+    name: Publish Chrome release
+    runs-on: ubuntu-latest
     steps:
-      - name: 'Checkout'
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: 'Setup Node'
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: 'npm'
+          cache: npm
 
-      - name: 'Install dependencies'
+      - name: Install dependencies
         run: npm ci
-      
-      - name: 'Build extension'
-        run: npm run build
-      
-      - name: 'Chrome: Compress to Zip'
-        run: |
-          sudo apt-get install -y zip
-          rm manifest.json
-          mv chrome-manifest.json manifest.json
-          zip -r asb-auto-subs-chrome dist html css imgs manifest.json
 
-      - name: 'Firefox: Compress to Zip'
+      - name: Test and build
         run: |
-          sudo apt-get install -y zip
-          rm manifest.json
-          mv firefox-manifest.json manifest.json
-          zip -r asb-auto-subs-firefox dist html css imgs manifest.json
+          npm test
+          npx tsc --noEmit
+          npm run build
 
-      - uses: 'marvinpinto/action-automatic-releases@latest'
-        with:
-          repo_token: '${{ secrets.GITHUB_TOKEN }}'
-          prerelease: false
-          files: |
-            *.zip
+      - name: Package Chrome extension
+        run: |
+          node -e 'const fs = require("fs"); const version = process.env.GITHUB_REF_NAME.replace(/^v/, ""); for (const file of ["package.json", "chrome-manifest.json"]) { if (JSON.parse(fs.readFileSync(file)).version !== version) throw new Error(file + " does not match the release tag"); }'
+          cp chrome-manifest.json manifest.json
+          zip -r "asb-auto-subs-chrome-${GITHUB_REF_NAME}.zip" dist html css imgs manifest.json
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          notes="release/${GITHUB_REF_NAME}.md"
+          if [ -f "$notes" ]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$notes" "asb-auto-subs-chrome-${GITHUB_REF_NAME}.zip"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "asb-auto-subs-chrome-${GITHUB_REF_NAME}.zip"
+          fi
